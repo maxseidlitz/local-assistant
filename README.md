@@ -149,6 +149,34 @@ uv run python scripts/healthcheck.py
 
 Gibt Latenz für Router- und Workhorse-Modell sowie VRAM-Auslastung aus.
 
+### Früher Prototyp (`prototype/`)
+
+Vor der heutigen Architektur gab es einen eigenständigen Prototyp. Er liegt unverändert in [`prototype/`](prototype/) und ist **nicht** Teil des Daemons:
+
+| Datei | Zweck |
+|---|---|
+| `daemon.py` | Phase-1-Daemon: Jeff wählt das Werkzeug, Ollama füllt die Parameter, danach läuft die Mac-Aktion |
+| `router.py` | schnelle Werkzeugwahl über Jeff (`/v1/systemone`), Rückfall auf Qwen bei Sicherheit unter 0,75 |
+| `helper.py` | Schwarm-Avatar (tkinter) mit lokalem Diktat |
+| `dictate.swift` | lokales Diktat mit Apples SpeechAnalyzer (macOS 26) |
+
+Das kompilierte Binary `dictate` ist nicht eingecheckt. Neu bauen:
+
+```bash
+swiftc -parse-as-library -o dictate dictate.swift   # Mikrofon- und Spracherkennungs-Rechte erlauben
+```
+
+### Jeff-Modell (nur für den Prototyp)
+
+Der Prototyp erwartet einen lokalen Jeff-Server auf `127.0.0.1:8765`. Jeff ist ein **fremdes** Modell (Fine-Tune von Qwen3.5, Apache-2.0, von `mstrasser`) und gehört **nicht** in dieses Repo. Die Gewichte lassen sich jederzeit neu laden:
+
+```bash
+git clone https://github.com/firelex/jeff && cd jeff
+uv run --no-default-groups hf download mstrasser/jeff-base --revision v1.3 --local-dir jeff-base-v1.3
+```
+
+Zuletzt genutzt wurde `Jeff-Qwen3.5-2B` v1.2 (inzwischen als veraltet markiert, als Revision weiter abrufbar). Der Jeff-Server nutzt denselben Port wie der Daemon, einen davon daher umkonfigurieren.
+
 ---
 
 ## Konfiguration
