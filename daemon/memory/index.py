@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import sqlite3
 import struct
 import threading
@@ -21,6 +22,7 @@ logger = structlog.get_logger(__name__)
 
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 100
+DEBOUNCE_SECONDS = 5.0
 
 
 def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
@@ -71,6 +73,14 @@ class VaultIndex:
                 "CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path)"
             )
             self._conn.commit()
+            row = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'vec_chunks'"
+            ).fetchone()
+        # Nach einem Neustart existiert die Vektortabelle bereits. Ohne die Dimension
+        # würde vector_search leer bleiben, bis eine Datei neu indexiert wird.
+        match = re.search(r"float\[(\d+)\]", row["sql"]) if row else None
+        if match:
+            self._embedding_dim = int(match.group(1))
 
     def _ensure_vec_table(self, dim: int) -> None:
         with self._lock:
@@ -106,6 +116,7 @@ class VaultIndex:
 
         chunks = _chunk_text(content)
         if not chunks:
+            self.remove_file(rel)
             return 0
 
         embeddings: list[list[float]] = []
@@ -120,16 +131,7 @@ class VaultIndex:
             embeddings.append(embedding)
 
         with self._lock:
-            old_ids = [
-                r[0]
-                for r in self._conn.execute(
-                    "SELECT id FROM chunks WHERE path = ?", (rel,)
-                ).fetchall()
-            ]
-            for old_id in old_ids:
-                self._conn.execute("DELETE FROM vec_chunks WHERE chunk_id = ?", (old_id,))
-            self._conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
-
+            self._delete_chunks(rel)
             for i, (chunk, embedding) in enumerate(zip(chunks, embeddings, strict=True)):
                 cur = self._conn.execute(
                     "INSERT INTO chunks (path, chunk_index, text, content_hash) "
@@ -144,7 +146,36 @@ class VaultIndex:
             self._conn.commit()
         return len(chunks)
 
+    def _delete_chunks(self, rel: str) -> None:
+        """Entfernt alle Einträge einer Datei. Der Aufrufer hält den Lock."""
+        old_ids = [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT id FROM chunks WHERE path = ?", (rel,)
+            ).fetchall()
+        ]
+        for old_id in old_ids:
+            self._conn.execute("DELETE FROM vec_chunks WHERE chunk_id = ?", (old_id,))
+        self._conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
+
+    def remove_file(self, rel: str) -> None:
+        with self._lock:
+            self._delete_chunks(rel)
+            self._conn.commit()
+
+    def remove_missing(self) -> int:
+        """Entfernt Einträge von Notizen, die es im Vault nicht mehr gibt."""
+        with self._lock:
+            paths = [
+                r[0] for r in self._conn.execute("SELECT DISTINCT path FROM chunks").fetchall()
+            ]
+        missing = [p for p in paths if not (self._vault.root / p).exists()]
+        for rel in missing:
+            self.remove_file(rel)
+        return len(missing)
+
     async def index_all(self) -> int:
+        self.remove_missing()
         total = 0
         for path in self._vault.iter_markdown_files():
             total += await self.index_file(path)
@@ -194,24 +225,42 @@ class _DebouncedHandler(FileSystemEventHandler):
         self._loop = loop
 
     def on_modified(self, event: FileSystemEvent) -> None:
-        if event.is_directory:
-            return
-        path = Path(event.src_path)
-        if path.suffix != ".md" or ".assistant" in path.parts:
-            return
-        self._index._pending_files.add(str(path))
-        if self._index._debounce_task and not self._index._debounce_task.done():
-            self._index._debounce_task.cancel()
-        self._index._debounce_task = self._loop.create_task(self._flush())
+        if not event.is_directory:
+            self._queue(event.src_path)
 
     def on_created(self, event: FileSystemEvent) -> None:
         self.on_modified(event)
 
+    def on_deleted(self, event: FileSystemEvent) -> None:
+        self.on_modified(event)
+
+    def on_moved(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            self._queue(event.src_path)
+            self._queue(event.dest_path)
+
+    def _queue(self, raw_path: str) -> None:
+        path = Path(raw_path)
+        if path.suffix != ".md" or ".assistant" in path.parts:
+            return
+        # watchdog ruft aus einem eigenen Thread auf, asyncio-Tasks dürfen aber
+        # nur im Event-Loop-Thread angelegt werden.
+        self._loop.call_soon_threadsafe(self._schedule, str(path))
+
+    def _schedule(self, path: str) -> None:
+        self._index._pending_files.add(path)
+        if self._index._debounce_task and not self._index._debounce_task.done():
+            self._index._debounce_task.cancel()
+        self._index._debounce_task = self._loop.create_task(self._flush())
+
     async def _flush(self) -> None:
-        await asyncio.sleep(5)
+        await asyncio.sleep(DEBOUNCE_SECONDS)
         files = list(self._index._pending_files)
         self._index._pending_files.clear()
+        self._index.remove_missing()
         for f in files:
+            if not Path(f).exists():
+                continue
             try:
                 await self._index.index_file(Path(f))
             except Exception as exc:
